@@ -17,6 +17,11 @@ DPO + NLL 一步训练 (压错误先验 + 提正样本信号).
   - 序列 logprob 用 fp64 累加: DPO margin = (policy - ref) 是两个 ~1e3 量级、几乎相等
     的数相减 (起点处 policy == ref), fp64 累加让这里的舍入噪声可忽略 (Softmax
     Cancellation 在 DPO 里的对应物)。
+  - lm_head 默认直接输出 fp32 logits (--logits-precision fp32, 与 stable 融合):
+    policy - ref 的逐 token 差是 KL 型小量, autocast 下 bf16 logits 的舍入
+    (|z|≥16 时间距 0.125) 在 logprob 计算之前就已存在, 算子修不掉 ("输入表示误差",
+    arXiv:2611.30835 §2/§4)。融合实现只为反向存 hidden, 不存 [chunk,V] logits。
+    --logits-precision bf16 切回旧行为做 A/B / 复现已发布结果。
 
 用法见文件末 / 对话中的执行命令.
 """
@@ -26,7 +31,8 @@ import torch.nn.functional as F
 from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig
 from peft import PeftModel, prepare_model_for_kbit_training
 
-from ignition.stable_ce import TOKEN_LOGPROB_IMPLS, CliffStats, CLIFF_FP32, CLIFF_BF16
+from ignition.stable_ce import (TOKEN_LOGPROB_IMPLS, CliffStats, CLIFF_FP32, CLIFF_BF16,
+                                stable_head_token_logprob, weight_is_bf16_exact)
 
 BASE_MODEL = "deepseek-ai/DeepSeek-R1-Distill-Qwen-14B"
 REASON = "Please reason step by step, and put your final answer within \\boxed{}."
@@ -70,13 +76,23 @@ def _loss_device(model):
     return model.device
 
 
+def _fused_head_ok(head):
+    """融合 fp32 路径的前提: 普通 Linear (无 bias, 不训练)。否则退回 head(hj)。"""
+    return (isinstance(head, torch.nn.Linear) and head.bias is None
+            and not head.weight.requires_grad)
+
+
 def compute_logprob(model, prompt_ids, comp_ids, with_grad, chunk_size=1024,
-                    keep=None, alpha=1.0, impl="stable", stats=None):
+                    keep=None, alpha=1.0, impl="stable", stats=None,
+                    logits_precision="fp32", head_exact_bf16=False):
     """per-token logprob(completion | prompt). 返回 (加权sum, 加权mean, 有效长度).
 
     impl:  "stable" = ignition/stable_ce.py (修 Softmax Collapse, 默认)
            "legacy" = torch.log_softmax + gather (旧实现, 用于 A/B)
     stats: 可选 CliffStats, 累计 token margin 越过 bf16/fp32 精度悬崖的比例。
+    logits_precision: "fp32" (默认) = lm_head 直接出 fp32 logits 并与 stable 融合
+           (stable_head_token_logprob); "bf16" = 旧行为, autocast 下 head(hj) 出 bf16 logits。
+           ref 与 policy 必须用同一设置 (main 里两阶段共用 args)。
     累加: 每块 logprob 先转 fp64 再求和, 结果为 fp64 标量 (见文件头 Cancellation 说明)。
 
     显存优化: 取隐藏态 [seq,H] 后 *只对 completion 位置* 分块过 lm_head,
@@ -104,6 +120,8 @@ def compute_logprob(model, prompt_ids, comp_ids, with_grad, chunk_size=1024,
     W = keep + alpha * (R_full - keep)                               # 加权长度
     grad_ctx = torch.enable_grad() if with_grad else torch.no_grad()
     token_logprob = TOKEN_LOGPROB_IMPLS[impl]
+    fused = (logits_precision == "fp32" and impl == "stable"
+             and head is not None and _fused_head_ok(head))
     total = None
     with grad_ctx, torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16):
         if transformer is not None and head is not None:
@@ -111,10 +129,19 @@ def compute_logprob(model, prompt_ids, comp_ids, with_grad, chunk_size=1024,
             resp_hidden = hidden[plen - 1:-1, :]                        # [R,H] 预测 completion 的位置
             for i in range(0, R, chunk_size):
                 hj = resp_hidden[i:i + chunk_size, :]
-                lj = head(hj)                                           # [chunk,vocab] 仅当前块 (autocast 下 bf16)
-                # 多卡切分时 lm_head 未必和 embed 同卡 -> 索引张量必须跟 lj 走
-                ct = comp_dev[i:i + chunk_size].to(lj.device)
-                lp, a = token_logprob(lj, ct)                           # fp32 计算; stable 只为反向存 bf16 logits
+                if fused:
+                    # fp32 logits + stable logprob 融合; 直接调 Function 绕过了 accelerate 的
+                    # device hook, 所以手动把 hidden 搬到 lm_head 所在卡 (可导)
+                    w = head.weight
+                    hj = hj.to(w.device)
+                    ct = comp_dev[i:i + chunk_size].to(w.device)
+                    lp, a = stable_head_token_logprob(hj, w, ct, exact_bf16=head_exact_bf16)
+                    lj = None
+                else:
+                    lj = head(hj)                                       # [chunk,vocab] 仅当前块 (autocast 下 bf16)
+                    # 多卡切分时 lm_head 未必和 embed 同卡 -> 索引张量必须跟 lj 走
+                    ct = comp_dev[i:i + chunk_size].to(lj.device)
+                    lp, a = token_logprob(lj, ct)                       # fp32 计算; stable 只为反向存 bf16 logits
                 if stats is not None:
                     stats.update(a[:max(min(keep - i, a.shape[0]), 0)])  # 只统计全权 token
                 lp = lp.double()
@@ -127,7 +154,7 @@ def compute_logprob(model, prompt_ids, comp_ids, with_grad, chunk_size=1024,
             del hidden, resp_hidden
             total = total.to(_loss_device(model))                       # 标量归拢到优化器所在卡
             return total, total / max(W, 1), R
-        else:                                                           # 兜底: 结构未知时回退老路径
+        else:                                                           # 兜底: 结构未知时回退老路径 (bf16 logits)
             logits = model(full).logits
             resp_logits = logits[:, plen - 1:-1, :]
             for i in range(0, R, chunk_size):
@@ -238,6 +265,10 @@ def main():
     ap.add_argument("--ce-impl", choices=["stable", "legacy"], default="stable",
                     help="token logprob 实现: stable=修 Softmax Collapse (arXiv:2610.31642, 默认); "
                          "legacy=旧的 log_softmax+gather, 用于 A/B 对照")
+    ap.add_argument("--logits-precision", choices=["fp32", "bf16"], default="fp32",
+                    help="lm_head 输出精度. fp32=直接出 fp32 logits 并与 stable 融合 (默认; 修 bf16 logits "
+                         "舍入对 policy-ref 小差值的污染, arXiv:2611.30835; 反向只存 hidden, 更省显存, "
+                         "多一次 lm_head GEMM); bf16=旧行为, 用于 A/B 和复现已发布结果. 需 --ce-impl stable")
     ap.add_argument("--adam-eps", type=float, default=1e-8,
                     help="AdamW eps. 论文: 背下样本后 margin 停在 m*≈log(1/eps) (1e-8→18.4, 刚过 fp32 悬崖 16.6). "
                          "stable 实现下悬崖不存在, 无需改; 用 legacy 时可取 >=1e-7 让 m* 落在悬崖内")
@@ -248,6 +279,9 @@ def main():
                          "起点 policy 与 ref 的 logprob 本应相等却带随机差, DPO margin 在 0 附近是噪声. "
                          "默认关闭此项以保持与已发布结果可复现; 新实验建议打开")
     args = ap.parse_args()
+    if args.logits_precision == "fp32" and args.ce_impl != "stable":
+        print("⚠️ --logits-precision fp32 只在 --ce-impl stable 下实现; legacy 退回 bf16 logits")
+        args.logits_precision = "bf16"
     random.seed(args.seed); torch.manual_seed(args.seed)
     # 按归一模式解析默认 beta / margin-stop (sum 和 token 的 margin 量级差 50~几千倍)
     if args.beta is None:
@@ -285,6 +319,18 @@ def main():
             if isinstance(m, torch.nn.Dropout) and m.p > 0:
                 m.p = 0.0; n_drop += 1
         print(f"dropout 已关闭: {n_drop} 个模块 (policy 与 ref 同条件, 起点 DPO margin 应≈0)")
+    head_exact_bf16 = False
+    if args.logits_precision == "fp32":
+        _, _head = _causal_parts(model)
+        if _head is not None and _fused_head_ok(_head):
+            head_exact_bf16 = weight_is_bf16_exact(_head.weight)
+            print(f"logits 精度: fp32 (融合 lm_head+stable) | lm_head.weight {_head.weight.dtype}, "
+                  f"值在 bf16 网格上: {head_exact_bf16} ({'走 bf16 张量核+fp32 输出' if head_exact_bf16 else '走 fp32 GEMM, 较慢'})")
+        else:
+            print("⚠️ lm_head 不是无 bias 的冻结 Linear / 结构未识别 -> 退回 bf16 logits")
+            args.logits_precision = "bf16"
+    else:
+        print("logits 精度: bf16 (旧行为)")
     n_train = sum(p.numel() for p in model.parameters() if p.requires_grad)
     print(f"trainable params: {n_train:,}")
 
@@ -303,10 +349,12 @@ def main():
         K = pr["keep"]
         sc, mc, _ = compute_logprob(model, pr["p"], pr["c"], with_grad=False,
                                     chunk_size=args.chunk_size, keep=K, alpha=args.ld_alpha,
-                                    impl=args.ce_impl, stats=ref_stats)
+                                    impl=args.ce_impl, stats=ref_stats,
+                                    logits_precision=args.logits_precision, head_exact_bf16=head_exact_bf16)
         sr, mr, _ = compute_logprob(model, pr["p"], pr["r"], with_grad=False,
                                     chunk_size=args.chunk_size, keep=K, alpha=args.ld_alpha,
-                                    impl=args.ce_impl)
+                                    impl=args.ce_impl,
+                                    logits_precision=args.logits_precision, head_exact_bf16=head_exact_bf16)
         pr["ref_c_sum"] = sc.item(); pr["ref_c_mean"] = mc.item()
         pr["ref_r_sum"] = sr.item(); pr["ref_r_mean"] = mr.item()
         gc.collect(); torch.cuda.empty_cache()
@@ -334,7 +382,9 @@ def main():
             K = pr["keep"]
             sum_c, mean_c, _ = compute_logprob(model, pr["p"], pr["c"], with_grad=True,
                                                chunk_size=args.chunk_size, keep=K, alpha=args.ld_alpha,
-                                               impl=args.ce_impl, stats=cliff)
+                                               impl=args.ce_impl, stats=cliff,
+                                               logits_precision=args.logits_precision,
+                                               head_exact_bf16=head_exact_bf16)
             if args.sft_only:
                 L_nll = -mean_c.float()
                 loss = L_nll
@@ -352,7 +402,9 @@ def main():
                 continue
             sum_r, mean_r, _ = compute_logprob(model, pr["p"], pr["r"], with_grad=True,
                                                chunk_size=args.chunk_size, keep=K, alpha=args.ld_alpha,
-                                               impl=args.ce_impl)
+                                               impl=args.ce_impl,
+                                               logits_precision=args.logits_precision,
+                                               head_exact_bf16=head_exact_bf16)
             if args.dpo_norm == "sum":
                 margin = args.beta * ((sum_c - pr["ref_c_sum"]) - (sum_r - pr["ref_r_sum"]))     # 原始DPO: SUM logprob
             else:

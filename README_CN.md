@@ -93,6 +93,7 @@ $$
 
 - **Reference logprob 预先计算并缓存**：用起始 adapter 的权重（即 reference）先过一遍所有 pair，训练时不需要来回切换 LoRA。
 - **分块投影 LM head**：只取一次隐藏态，只对 completion 位置分块过 `lm_head`，从不物化完整的 `[seq, vocab]` logits。22k token 时每条序列可省约 6.2 GiB。
+- **lm_head 直接输出 fp32 logits**（`--logits-precision fp32`，默认）：DPO margin 里 `lp_policy − lp_ref` 是两个几乎相等的 log-prob 之差，属于 KL 型小量。autocast 下 lm_head 输出 bf16 logits，|z|≥16 时舍入间距 0.125，这部分误差在任何 log-prob 实现之前就已存在（arXiv:2611.30835 所说的"输入表示误差"）。现在投影与稳定 log-prob 融合为一个 autograd 函数：bf16×bf16 乘积在 fp32 中精确累加，反向只保存 hidden、重算一次 lm_head，因此不再为每 1024 个 token 保存约 0.3 GiB 的 logits。`--logits-precision bf16` 可切回旧行为，用于 A/B 对比或复现已发布结果。测试见 `tests_stable_head.py`。
 - **只给正例补 EOS**：采样时用 `skip_special_tokens=True` 解码，模型自己生成的 EOS 被去掉了，补回来才是真实目标。
 - **加载时丢弃退化 pair**：空正例、空反例、正反例相同。这三种会悄悄产生零梯度或单边梯度，而训练日志看起来仍然正常。
 
